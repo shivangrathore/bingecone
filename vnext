@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""vnext - play a folder of videos in VLC, in episode order, continuing where you left off.
+
+Usage:
+  vnext                 continue in current folder
+  vnext DIR             continue in DIR
+  vnext DIR 3           start DIR from 3rd video
+  vnext FILE            start from FILE, then play the rest of its folder
+  vnext -l [DIR]        list videos and show where it would start (no playback)
+  vnext -p [DIR]        write DIR/playlist.m3u (all videos, in order)
+
+"Continue" reads VLC's own history (~/.config/vlc/vlc-qt-interface.conf):
+  - last video was stopped mid-way  -> start from it (VLC resumes the position)
+  - last video finished              -> start from the next one
+"""
+import os
+import re
+import subprocess
+import sys
+from urllib.parse import unquote
+
+VIDEO_EXT = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts", ".wmv",
+             ".flv", ".mpg", ".mpeg", ".3gp", ".ogv"}
+VLC_CONF = os.path.expanduser("~/.config/vlc/vlc-qt-interface.conf")
+
+
+def natural_key(name):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+
+
+def list_videos(folder):
+    names = [n for n in os.listdir(folder)
+             if os.path.splitext(n)[1].lower() in VIDEO_EXT
+             and os.path.isfile(os.path.join(folder, n))]
+    return [os.path.join(folder, n) for n in sorted(names, key=natural_key)]
+
+
+def split_qt_list(value):
+    """Split a QSettings ini string list: a, "b, with comma", c"""
+    items = re.findall(r'\s*(?:"((?:[^"\\]|\\.)*)"|([^,]*))\s*(?:,|$)', value)
+    return [q or p for q, p in items if q or p]
+
+
+def vlc_history():
+    """Yield (path, resume_ms) from VLC's recent list, most recent first."""
+    try:
+        with open(VLC_CONF, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return
+    m = re.search(r"^\[RecentsMRL\]\n(.*?)(?=^\[|\Z)", text, re.M | re.S)
+    if not m:
+        return
+    kv = dict(line.split("=", 1) for line in m.group(1).splitlines() if "=" in line)
+    uris = split_qt_list(kv.get("list", ""))
+    times = split_qt_list(kv.get("times", ""))
+    for i, uri in enumerate(uris):
+        if not uri.startswith("file://"):
+            continue
+        try:
+            t = int(times[i])
+        except (IndexError, ValueError):
+            t = -1
+        yield os.path.realpath(unquote(uri[len("file://"):])), t
+
+
+def continue_index(videos):
+    """0-based index to start from, based on VLC history."""
+    index = {os.path.realpath(v): i for i, v in enumerate(videos)}
+    for path, t in vlc_history():
+        if path in index:
+            i = index[path]
+            return i if t > 0 else i + 1  # >0 = stopped mid-way; else finished
+    return 0
+
+
+def die(msg):
+    print(f"vnext: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def main(argv):
+    mode = "play"
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    if argv and argv[0] in ("-l", "-p"):
+        mode = {"-l": "list", "-p": "m3u"}[argv.pop(0)]
+
+    target = os.path.abspath(argv[0]) if argv else os.getcwd()
+    start_file = None
+    if os.path.isfile(target):
+        start_file, target = os.path.realpath(target), os.path.dirname(target)
+    if not os.path.isdir(target):
+        die(f"not a folder or file: {target}")
+
+    videos = list_videos(target)
+    if not videos:
+        die(f"no videos in {target}")
+
+    if mode == "m3u":
+        out = os.path.join(target, "playlist.m3u")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("#EXTM3U\n")
+            for v in videos:
+                fh.write(f"#EXTINF:-1,{os.path.splitext(os.path.basename(v))[0]}\n")
+                fh.write(os.path.basename(v) + "\n")
+        print(f"wrote {out} ({len(videos)} videos)")
+        return
+
+    if start_file:
+        start = [os.path.realpath(v) for v in videos].index(start_file)
+    elif len(argv) > 1:
+        try:
+            start = int(argv[1]) - 1
+        except ValueError:
+            die(f"episode number expected, got {argv[1]!r}")
+        if not 0 <= start < len(videos):
+            die(f"pick 1-{len(videos)}")
+    else:
+        start = continue_index(videos)
+
+    if mode == "list":
+        for i, v in enumerate(videos):
+            mark = "▶" if i == start else ("✓" if i < start else " ")
+            print(f" {mark} {i + 1:>2}. {os.path.basename(v)}")
+        if start >= len(videos):
+            print("   all watched")
+        return
+
+    if start >= len(videos):
+        print(f"All {len(videos)} watched. Restart with: vnext \"{target}\" 1")
+        return
+
+    print(f"▶ {os.path.basename(videos[start])}  ({start + 1}/{len(videos)}, "
+          f"{len(videos) - start - 1} more queued)")
+    subprocess.Popen(["vlc", *videos[start:]], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
