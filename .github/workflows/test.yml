@@ -1,0 +1,44 @@
+name: test
+on: [push, pull_request]
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install VLC and ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y vlc ffmpeg playerctl
+      - name: Install VLC and ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install vlc ffmpeg -y --no-progress
+      - run: pip install numpy
+      - run: python -m unittest discover -s tests -v
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          ./install.ps1
+          $dir = "$env:LOCALAPPDATA\Programs\bingecone"
+          New-Item -ItemType Directory demo | Out-Null
+          New-Item demo\e1.mkv, demo\e2.mkv | Out-Null
+          & "$dir\bingecone.cmd" -l demo
+          if ($LASTEXITCODE -ne 0) { throw "bingecone failed" }
+          Get-ItemProperty "HKCU:\Software\Classes\Directory\shell\bingecone\command"
+          ./install.ps1 -Uninstall
+          if (Test-Path $dir) { throw "uninstall left files" }
+      - name: Installer (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ./install.sh
+          ~/.local/bin/bingecone -h
+          ./install.sh --uninstall
