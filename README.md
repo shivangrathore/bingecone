@@ -86,6 +86,12 @@ Install [Ollama](https://ollama.com/download), then:
 ollama pull qwen2.5vl:7b
 ```
 
+You don't need to keep Ollama running. If it is installed but off, bingecone
+starts `ollama serve` when there is an episode to analyse and stops it when the
+analysis is done. A server that is already running is used and left alone. Set
+`BINGECONE_OLLAMA=off` to never start it, or to the path of the `ollama` program
+if it isn't found.
+
 The model is about 6 GB. Without it, intro skipping still works. To use another
 vision model, pass `--model NAME` or set `BINGECONE_MODEL`.
 
@@ -130,7 +136,7 @@ seek back into an intro and it plays.
 |---|---|
 | Nothing is skipped | `watch.log` in `~/.cache/bingecone` or `%LOCALAPPDATA%\bingecone` |
 | `VLC not found` | set `BINGECONE_VLC` to the full path of the VLC program |
-| `credits off (...)` | start Ollama and pull the model |
+| `credits off (...)` | pull the model; if Ollama won't start, see `ollama.log` in the cache folder |
 | Always starts at episode 1 | enable VLC's recently played list, and close VLC normally |
 
 ## Uninstall

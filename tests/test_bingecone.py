@@ -96,6 +96,48 @@ class Credits(unittest.TestCase):
         self.assertIsNone(self.find(0, 0))
 
 
+FAKE_OLLAMA = """
+import http.server, os
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"models": [{"name": "m:latest"}]}')
+host, port = os.environ["OLLAMA_HOST"].split(":")
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+"""
+
+
+class OllamaServer(TempDir):
+    def setUp(self):
+        super().setUp()
+        host = f"127.0.0.1:{bingecone.free_port()}"
+        for patch in (mock.patch.dict(os.environ, OLLAMA_HOST=host, no_proxy="127.0.0.1"),
+                      mock.patch.object(bingecone, "CACHE_DIR", str(self.dir)),
+                      mock.patch.object(bingecone, "ollama_command",
+                                        lambda: [sys.executable, "-c", FAKE_OLLAMA])):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(bingecone.stop_ollama)
+
+    def test_started_when_off_and_stopped_after(self):
+        self.assertIsNone(bingecone.start_ollama("m"))
+        self.assertTrue(bingecone.ollama_up())
+        bingecone.stop_ollama()
+        self.assertFalse(bingecone.ollama_up())
+
+    def test_running_server_is_left_alone(self):
+        server = subprocess.Popen([sys.executable, "-c", FAKE_OLLAMA])
+        self.addCleanup(server.wait)
+        self.addCleanup(server.kill)
+        until = time.time() + 15
+        while not bingecone.ollama_up() and time.time() < until:
+            time.sleep(0.1)
+        self.assertIsNone(bingecone.start_ollama("m"))
+        bingecone.stop_ollama()
+        self.assertIsNone(server.poll())
+
+
 @unittest.skipUnless(HAVE_NUMPY and HAVE_FFMPEG, "needs numpy and ffmpeg")
 class Intro(TempDir):
     def test_finds_shared_audio(self):
@@ -154,7 +196,7 @@ class RealVlc(TempDir):
         cache.mkdir()
         env = dict(os.environ, BINGECONE_CACHE_DIR=str(cache), BINGECONE_BACKEND="http",
                    BINGECONE_VLC=VLC, BINGECONE_VLC_ARGS=HEADLESS + " --play-and-exit",
-                   OLLAMA_HOST="127.0.0.1:9")
+                   OLLAMA_HOST="127.0.0.1:9", BINGECONE_OLLAMA="off")
         with mock.patch.object(bingecone, "CACHE_DIR", str(cache)), \
                 mock.patch.object(bingecone, "CACHE", str(cache / "analysis.json")):
             entry = {"sig": bingecone.folder_sig(videos),

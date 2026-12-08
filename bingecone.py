@@ -21,7 +21,9 @@ Auto-skip intros and end credits (opt-in):
   Credits  a local vision model (Ollama) looks at frames walking back from the
            end and finds where the credits start. There VLC moves on to the next
            episode, or jumps to the scene after the credits if there is one.
-           The last episode's credits play. Off if Ollama isn't running.
+           The last episode's credits play. If Ollama is installed but not
+           running it is started for the analysis, then stopped again
+           (BINGECONE_OLLAMA=off to disable).
   Each skip happens once per episode, so seeking back into an intro replays it.
   Results are cached. The first run analyses in the background while you watch
   (current episode first), logging to watch.log in the cache folder:
@@ -33,6 +35,7 @@ Auto-skip intros and end credits (opt-in):
   - last video finished              -> start from the next one
 """
 import argparse
+import atexit
 import base64
 import contextlib
 import hashlib
@@ -410,6 +413,70 @@ def ollama_problem(model):
     return None
 
 
+ollama_proc = None      # the server we started ourselves, if any
+
+
+def ollama_command():
+    """How to start the Ollama server here, or None if we can't or shouldn't."""
+    exe = os.environ.get("BINGECONE_OLLAMA")
+    if exe == "off":
+        return None
+    if urllib.parse.urlparse(ollama_url()).hostname not in ("127.0.0.1", "localhost", "::1"):
+        return None                             # remote server: not ours to start
+    exe = exe or shutil.which("ollama")
+    if not exe and WINDOWS:
+        local = os.environ.get("LOCALAPPDATA", "")
+        installed = os.path.join(local, "Programs", "Ollama", "ollama.exe")
+        exe = installed if os.path.isfile(installed) else None
+    return [exe, "serve"] if exe else None
+
+
+def ollama_up():
+    try:
+        with urllib.request.urlopen(ollama_url() + "/api/tags", timeout=10):
+            return True
+    except OSError:
+        return False
+
+
+def start_ollama(model):
+    """Start the server if nothing answers. Returns ollama_problem(model)."""
+    global ollama_proc
+    command = None if ollama_up() else ollama_command()
+    if command:
+        stop_ollama()
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        env = dict(os.environ, OLLAMA_HOST=urllib.parse.urlparse(ollama_url()).netloc)
+        try:
+            with open(os.path.join(CACHE_DIR, "ollama.log"), "w") as out:
+                ollama_proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out,
+                                               stderr=subprocess.STDOUT, env=env, **QUIET)
+        except OSError as e:
+            return f"could not start Ollama: {e}"
+        until = time.time() + 30
+        while time.time() < until and ollama_proc.poll() is None and not ollama_up():
+            time.sleep(0.3)
+    return ollama_problem(model)
+
+
+def stop_ollama():
+    """Stop the server, but only if we started it."""
+    global ollama_proc
+    proc, ollama_proc = ollama_proc, None
+    if proc is None or proc.poll() is not None:
+        return
+    if WINDOWS:                                 # /T takes the model runner with it
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       capture_output=True, **QUIET)
+    else:
+        proc.terminate()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=10)
+
+
+atexit.register(stop_ollama)    # also covers VLC closing mid-analysis
+
+
 def grab_frame(path, t):
     r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{t:.2f}", "-i", path,
                         "-an", "-sn", "-dn", "-frames:v", "1", "-vf", "scale=448:-2",
@@ -480,12 +547,18 @@ def find_credits(path, dur, model):
     return [round(start, 1), round(end, 1)]
 
 
+def cached_credits(path):
+    path = path_key(path)
+    entry = load_cache()["credits"].get(path)
+    return entry if entry and entry.get("sig") == file_sig(path) else None
+
+
 def get_credits(path, model, fresh=False):
     path = path_key(path)
     sig = file_sig(path)
     if not fresh:
-        entry = load_cache()["credits"].get(path)
-        if entry and entry.get("sig") == sig:
+        entry = cached_credits(path)
+        if entry:
             return entry
     dur = probe_duration(path)
     entry = {"sig": sig, "model": model, "dur": round(dur, 1),
@@ -658,22 +731,28 @@ def watch(videos, start, model):
                 f"/{len(playlist)} found")
         except Exception as e:                       # numpy missing, ffmpeg error...
             log(f"intro detection off: {e!r}")
-        problem = ollama_problem(model)
-        if problem:
-            log(f"credits detection off: {problem}")
-            return
+        problem = None
         for p in playlist:
             t = time.time()
             try:
-                entry = get_credits(p, model)
+                entry = cached_credits(p)
+                if not entry and not problem:
+                    problem = start_ollama(model)
+                    if problem:
+                        log(f"credits detection off: {problem}")
+                    else:
+                        entry = get_credits(p, model)
             except Exception as e:                   # Ollama went away mid-way, etc.
                 log(f"credits failed for {os.path.basename(p)}: {e!r}")
+                continue
+            if not entry:
                 continue
             info[p]["credits"], info[p]["dur"] = entry["range"], entry["dur"]
             rng = entry["range"]
             log(f"credits {os.path.basename(p)}: "
                 f"{fmt(rng[0]) + '-' + fmt(rng[1]) if rng else 'none'}"
                 f" ({time.time() - t:.0f}s)")
+        stop_ollama()
 
     threading.Thread(target=analyse, daemon=True).start()
 
@@ -753,7 +832,7 @@ def scan(videos, model):
     except Exception as e:
         print(f"  intro detection failed: {e!r}")
         intros = {}
-    problem = ollama_problem(model)
+    problem = start_ollama(model)
     print(f"credits: {problem}" if problem else
           f"credits: asking {model} (the first frame loads the model)...", flush=True)
     for i, v in enumerate(videos):
@@ -775,6 +854,7 @@ def scan(videos, model):
             except Exception as e:
                 line += f"\n       credits failed: {e!r}"
         print(line, flush=True)
+    stop_ollama()
 
 
 def setup_streams():
@@ -883,6 +963,8 @@ def main(argv):
 
     if args.skip:
         problem = ollama_problem(args.model)
+        if problem and ollama_command() and not ollama_up():
+            problem = None                      # the watcher will start it
         print("auto-skip on: intro (audio match)" +
               (f", credits off ({problem})" if problem else f", credits ({args.model})") +
               f"\n  log: {WATCH_LOG}")
