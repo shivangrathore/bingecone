@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""vnext - play a folder of videos in VLC, in episode order, continuing where you left off.
+"""bingecone - play a folder of videos in VLC, in episode order, continuing where you left off.
 
 Usage:
-  vnext                 continue in current folder
-  vnext DIR             continue in DIR
-  vnext DIR 3           start DIR from 3rd video
-  vnext FILE            start from FILE, then play the rest of its folder
-  vnext -l [DIR]        list videos and show where it would start (no playback)
-  vnext -p [DIR]        write DIR/playlist.m3u (all videos, in order)
+  bingecone                 continue in current folder
+  bingecone DIR             continue in DIR
+  bingecone DIR 3           start DIR from 3rd video
+  bingecone FILE            start from FILE, then play the rest of its folder
+  bingecone -l [DIR]        list videos and show where it would start (no playback)
+  bingecone -p [DIR]        write DIR/playlist.m3u (all videos, in order)
 
 Auto-skip intros and end credits (opt-in):
-  vnext -s [DIR|FILE] [N]   play as above, skipping intros and credits
-  vnext --scan [DIR]        analyse the folder now and print what would be skipped
+  bingecone -s [DIR|FILE] [N]   play as above, skipping intros and credits
+  bingecone --scan [DIR]        analyse the folder now and print what would be skipped
   --model NAME              Ollama vision model for credits
-                            (default qwen2.5vl:7b, or $VNEXT_MODEL)
+                            (default qwen2.5vl:7b, or $BINGECONE_MODEL)
 
   Intro    audio fingerprints of the first 10 min of each episode are compared
            with neighbouring episodes; a 15s-3min stretch that several of them
@@ -23,36 +23,66 @@ Auto-skip intros and end credits (opt-in):
            episode, or jumps to the scene after the credits if there is one.
            The last episode's credits play. Off if Ollama isn't running.
   Each skip happens once per episode, so seeking back into an intro replays it.
-  Results are cached in ~/.cache/vnext/. The first run analyses in the
-  background while you watch (current episode first). Log: ~/.cache/vnext/watch.log
+  Results are cached. The first run analyses in the background while you watch
+  (current episode first), logging to watch.log in the cache folder:
+  ~/.cache/bingecone (Linux) or %LOCALAPPDATA%\\bingecone (Windows).
 
-"Continue" reads VLC's own history (~/.config/vlc/vlc-qt-interface.conf):
+"Continue" reads VLC's own history (~/.config/vlc/vlc-qt-interface.conf, or
+%APPDATA%\\vlc\\vlc-qt-interface.ini on Windows):
   - last video was stopped mid-way  -> start from it (VLC resumes the position)
   - last video finished              -> start from the next one
 """
 import argparse
 import base64
-import fcntl
+import contextlib
 import hashlib
 import json
+import math
 import os
+import pathlib
 import re
+import secrets
+import shlex
 import shutil
-import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import unquote, urlparse
+
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import msvcrt
+    import winreg
+else:
+    import fcntl
+
+# keep ffmpeg & co. from flashing console windows
+QUIET = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+GUI = False             # True when there is no console (Explorer menu, pythonw)
 
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts", ".wmv",
              ".flv", ".mpg", ".mpeg", ".3gp", ".ogv"}
-VLC_CONF = os.path.expanduser("~/.config/vlc/vlc-qt-interface.conf")
 
-CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
-                         "vnext")
+
+def default_paths():
+    """(VLC's Qt history file, bingecone's cache folder)"""
+    home = os.path.expanduser("~")
+    if WINDOWS:
+        roaming = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+        local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        return (os.path.join(roaming, "vlc", "vlc-qt-interface.ini"),
+                os.path.join(local, "bingecone"))
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache")
+    return os.path.join(config, "vlc", "vlc-qt-interface.conf"), os.path.join(cache, "bingecone")
+
+
+VLC_CONF = os.environ.get("BINGECONE_VLC_CONF") or default_paths()[0]
+CACHE_DIR = os.environ.get("BINGECONE_CACHE_DIR") or default_paths()[1]
 CACHE = os.path.join(CACHE_DIR, "analysis.json")
 WATCH_LOG = os.path.join(CACHE_DIR, "watch.log")
 WATCH_PID = os.path.join(CACHE_DIR, "watch.pid")
@@ -78,6 +108,22 @@ def split_qt_list(value):
     return [q or p for q, p in items if q or p]
 
 
+def path_key(path):
+    """Comparable form of a path (case-insensitive on Windows)."""
+    return os.path.normcase(os.path.realpath(path))
+
+
+def uri_to_path(uri):
+    """Key for a file:// MRL, or None for anything else."""
+    u = urllib.parse.urlparse(uri)
+    if u.scheme != "file":
+        return None
+    path = u.path
+    if u.netloc and u.netloc != "localhost":        # network share
+        path = f"//{u.netloc}{path}"
+    return path_key(urllib.request.url2pathname(path))
+
+
 def vlc_history():
     """Yield (path, resume_ms) from VLC's recent list, most recent first."""
     try:
@@ -92,18 +138,19 @@ def vlc_history():
     uris = split_qt_list(kv.get("list", ""))
     times = split_qt_list(kv.get("times", ""))
     for i, uri in enumerate(uris):
-        if not uri.startswith("file://"):
+        path = uri_to_path(uri)
+        if not path:
             continue
         try:
             t = int(times[i])
         except (IndexError, ValueError):
             t = -1
-        yield os.path.realpath(unquote(uri[len("file://"):])), t
+        yield path, t
 
 
 def continue_index(videos):
     """0-based index to start from, based on VLC history."""
-    index = {os.path.realpath(v): i for i, v in enumerate(videos)}
+    index = {path_key(v): i for i, v in enumerate(videos)}
     for path, t in vlc_history():
         if path in index:
             i = index[path]
@@ -111,8 +158,16 @@ def continue_index(videos):
     return 0
 
 
+def popup(msg):
+    """Message box for runs without a console (Windows only)."""
+    if GUI and WINDOWS:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, msg, "bingecone", 0x40)
+
+
 def die(msg):
-    print(f"vnext: {msg}", file=sys.stderr)
+    print(f"bingecone: {msg}", file=sys.stderr)
+    popup(msg)
     sys.exit(1)
 
 
@@ -139,17 +194,47 @@ def load_cache():
     return data
 
 
+@contextlib.contextmanager
+def locked(path):
+    with open(path, "a") as fh:
+        if WINDOWS:
+            while True:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            yield
+
+
+def replace_file(src, dst):
+    """os.replace, retrying while a reader has dst open (Windows)."""
+    for _ in range(50):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    os.replace(src, dst)
+
+
 def update_cache(change):
     """Read-modify-write the cache under a lock (several watchers may run)."""
     os.makedirs(CACHE_DIR, exist_ok=True)
-    with open(CACHE + ".lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with locked(CACHE + ".lock"):
         data = load_cache()
         change(data)
         tmp = f"{CACHE}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=1)
-        os.replace(tmp, CACHE)
+        replace_file(tmp, CACHE)
 
 
 def file_sig(path):
@@ -164,7 +249,7 @@ def folder_sig(videos):
 
 def probe_duration(path):
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                        "-of", "csv=p=0", path], capture_output=True, text=True)
+                        "-of", "csv=p=0", path], capture_output=True, text=True, **QUIET)
     return float(r.stdout.strip())
 
 
@@ -186,7 +271,7 @@ def head_fingerprint(path):
     np = _np()
     r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-t", str(HEAD), "-i", path,
                         "-vn", "-sn", "-dn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "-"],
-                       capture_output=True)
+                       capture_output=True, **QUIET)
     return fingerprint(np.frombuffer(r.stdout, dtype="<i2").astype(np.float32) / 32768)
 
 
@@ -329,7 +414,7 @@ def grab_frame(path, t):
     r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{t:.2f}", "-i", path,
                         "-an", "-sn", "-dn", "-frames:v", "1", "-vf", "scale=448:-2",
                         "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", "-"],
-                       capture_output=True, timeout=120)
+                       capture_output=True, timeout=120, **QUIET)
     return r.stdout
 
 
@@ -396,7 +481,7 @@ def find_credits(path, dur, model):
 
 
 def get_credits(path, model, fresh=False):
-    path = os.path.realpath(path)
+    path = path_key(path)
     sig = file_sig(path)
     if not fresh:
         entry = load_cache()["credits"].get(path)
@@ -409,55 +494,158 @@ def get_credits(path, model, fresh=False):
     return entry
 
 
+# ----------------------------------------------------------------- player --
+
+class MprisPlayer:
+    """Control VLC over MPRIS with playerctl (Linux)."""
+
+    def state(self):
+        """(status, position_s, path or None), or None if VLC isn't running."""
+        try:
+            r = subprocess.run(["playerctl", "-p", "vlc", "metadata", "--format",
+                                "{{status}}\t{{position}}\t{{xesam:url}}"],
+                               capture_output=True, text=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            return None
+        if r.returncode:
+            return None
+        status, pos, url = (r.stdout.rstrip("\n").split("\t") + ["", "", ""])[:3]
+        return status, int(pos or 0) / 1e6, uri_to_path(url)
+
+    def _run(self, *args):
+        subprocess.run(["playerctl", "-p", "vlc", *args], capture_output=True, timeout=5)
+
+    def seek(self, sec):
+        self._run("position", f"{sec:.1f}")
+
+    def next(self):
+        self._run("next")
+
+
+class HttpPlayer:
+    """Control VLC over its web interface on localhost (Windows, or any OS)."""
+
+    def __init__(self, port, password):
+        self.base = f"http://127.0.0.1:{port}/requests/"
+        self.auth = "Basic " + base64.b64encode(f":{password}".encode()).decode()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.paths = {}                      # playlist id -> path
+
+    def _get(self, page, **params):
+        url = self.base + page + ("?" + urllib.parse.urlencode(params) if params else "")
+        req = urllib.request.Request(url, headers={"Authorization": self.auth})
+        with self.opener.open(req, timeout=5) as r:
+            return json.load(r)
+
+    def _load_paths(self, node):
+        if "uri" in node:
+            self.paths[str(node.get("id"))] = uri_to_path(node["uri"])
+        for child in node.get("children", []):
+            self._load_paths(child)
+
+    def state(self):
+        try:
+            s = self._get("status.json")
+            item = str(s.get("currentplid"))
+            if item not in self.paths:
+                self._load_paths(self._get("playlist.json"))
+        except (OSError, ValueError):
+            return None
+        length = s.get("length") or 0
+        # "time" is whole seconds; the position fraction is finer
+        pos = s.get("position", 0) * length if length > 0 else s.get("time", 0)
+        return str(s.get("state", "")).capitalize(), pos, self.paths.get(item)
+
+    def seek(self, sec):
+        self._get("status.json", command="seek", val=math.ceil(sec))
+
+    def next(self):
+        self._get("status.json", command="pl_next")
+
+
+def backend():
+    return os.environ.get("BINGECONE_BACKEND") or ("http" if WINDOWS else "mpris")
+
+
+def make_player():
+    if backend() != "http":
+        return MprisPlayer()
+    port, _, password = os.environ.get("BINGECONE_HTTP", "").partition(":")
+    if not password:
+        die("--watch is internal; use bingecone -s")
+    return HttpPlayer(int(port), password)
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def find_vlc():
+    found = os.environ.get("BINGECONE_VLC") or shutil.which("vlc")
+    if found or not WINDOWS:
+        return found
+    folders = []
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, r"SOFTWARE\VideoLAN\VLC", 0,
+                                    winreg.KEY_READ | view) as key:
+                    folders.append(winreg.QueryValueEx(key, "InstallDir")[0])
+            except OSError:
+                pass
+    folders += [os.path.join(os.environ[v], "VideoLAN", "VLC")
+                for v in ("ProgramFiles", "ProgramFiles(x86)") if v in os.environ]
+    return next((exe for exe in (os.path.join(f, "vlc.exe") for f in folders)
+                 if os.path.isfile(exe)), None)
+
+
+def launch_vlc(exe, videos, extra):
+    options = shlex.split(os.environ.get("BINGECONE_VLC_ARGS", "")) + extra
+    cmd = [exe, *options, *videos]
+    if WINDOWS and len(subprocess.list2cmdline(cmd)) > 30000:    # 32767 is the limit
+        queue = os.path.join(CACHE_DIR, "queue.m3u8")
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(queue, "w", encoding="utf-8") as fh:
+            fh.writelines(pathlib.Path(v).as_uri() + "\n" for v in videos)
+        cmd = [exe, *options, queue]
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 # ---------------------------------------------------------------- watcher --
-
-def vlc_state():
-    """(status, position_s, real_path or None), or None if VLC isn't running."""
-    try:
-        r = subprocess.run(["playerctl", "-p", "vlc", "metadata", "--format",
-                            "{{status}}\t{{position}}\t{{xesam:url}}"],
-                           capture_output=True, text=True, timeout=5)
-    except subprocess.TimeoutExpired:
-        return None
-    if r.returncode:
-        return None
-    status, pos, url = (r.stdout.rstrip("\n").split("\t") + ["", "", ""])[:3]
-    path = os.path.realpath(unquote(urlparse(url).path)) if url.startswith("file://") else None
-    return status, int(pos or 0) / 1e6, path
-
-
-def vlc(*args):
-    subprocess.run(["playerctl", "-p", "vlc", *args], capture_output=True, timeout=5)
-
 
 def notify(title, body=""):
     if shutil.which("notify-send"):
-        subprocess.run(["notify-send", "-a", "vnext", "-t", "3000", title, body],
+        subprocess.run(["notify-send", "-a", "bingecone", "-t", "3000", title, body],
                        capture_output=True)
 
 
 def take_over_watch():
-    """Stop an older watcher (a new vnext -s replaced VLC's playlist)."""
+    """Claim the watcher slot; an older watcher sees this and exits."""
     os.makedirs(CACHE_DIR, exist_ok=True)
-    try:
-        with open(WATCH_PID) as fh:
-            old = int(fh.read().strip())
-        with open(f"/proc/{old}/cmdline", "rb") as fh:
-            if old != os.getpid() and b"--watch" in fh.read():
-                os.kill(old, signal.SIGTERM)
-    except (OSError, ValueError):
-        pass
     with open(WATCH_PID, "w") as fh:
         fh.write(str(os.getpid()))
 
 
-def watch(videos, start, model):
-    take_over_watch()
+def replaced():
+    """True once a newer bingecone -s has started its own watcher."""
     try:
-        os.nice(10)
+        with open(WATCH_PID) as fh:
+            owner = fh.read().strip()
     except OSError:
-        pass
-    playlist = [os.path.realpath(v) for v in videos[start:]]
+        return False
+    return owner not in ("", str(os.getpid()))
+
+
+def watch(videos, start, model):
+    player = make_player()
+    take_over_watch()
+    if not WINDOWS:                     # Windows: priority is set at launch
+        with contextlib.suppress(OSError):
+            os.nice(10)
+    playlist = [path_key(v) for v in videos[start:]]
     info = {p: {} for p in playlist}       # filled in by the analysis thread
     log(f"watching {len(playlist)} videos, model {model}")
 
@@ -491,7 +679,10 @@ def watch(videos, start, model):
 
     done, seen, last_seen = set(), False, time.time()
     while True:
-        state = vlc_state()
+        if replaced():
+            log("newer bingecone took over, exiting")
+            return
+        state = player.state()
         now = time.time()
         if state is None:
             if now - last_seen > (8 if seen else 90):
@@ -510,7 +701,7 @@ def watch(videos, start, model):
                 s, e = intro
                 if s - 0.25 <= pos < e - 3:
                     done.add((path, "intro"))
-                    vlc("position", f"{e:.1f}")
+                    player.seek(e)
                     log(f"skipped intro {fmt(s)}-{fmt(e)} in {name}")
                     notify("⏭ Skipped intro", name)
                 elif pos < s:
@@ -521,11 +712,11 @@ def watch(videos, start, model):
                 if s <= pos < e - 2:
                     done.add((path, "credits"))
                     if e < dur - 2:
-                        vlc("position", f"{e:.1f}")
+                        player.seek(e)
                         log(f"skipped credits to post-credits scene in {name}")
                         notify("⏭ Skipped credits", "post-credits scene")
                     elif path != playlist[-1]:
-                        vlc("next")
+                        player.next()
                         log(f"credits at {fmt(s)} in {name}: next episode")
                         notify("⏭ Skipped credits", "next episode")
                 elif pos < s:
@@ -546,7 +737,7 @@ def skip_summary(videos):
         it = intros.get(os.path.basename(v))
         if it:
             parts.append(f"intro {fmt(it[0])}-{fmt(it[1])}")
-        cr = cache["credits"].get(os.path.realpath(v))
+        cr = cache["credits"].get(path_key(v))
         if cr and cr.get("range"):
             parts.append(f"credits {fmt(cr['range'][0])}")
         out[os.path.basename(v)] = "  ".join(parts)
@@ -586,8 +777,20 @@ def scan(videos, model):
         print(line, flush=True)
 
 
+def setup_streams():
+    global GUI
+    GUI = sys.stdout is None or sys.stderr is None
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is None:
+            setattr(sys, name, open(os.devnull, "w"))
+        elif WINDOWS:                   # redirected output defaults to a legacy codepage
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv):
-    ap = argparse.ArgumentParser(prog="vnext", add_help=False)
+    setup_streams()
+    ap = argparse.ArgumentParser(prog="bingecone", add_help=False)
     ap.add_argument("target", nargs="?")
     ap.add_argument("episode", nargs="?")
     ap.add_argument("-h", "--help", action="store_true")
@@ -596,12 +799,14 @@ def main(argv):
     ap.add_argument("-s", "--skip", action="store_true")
     ap.add_argument("--scan", action="store_true")
     ap.add_argument("--watch", action="store_true")        # internal: the skip watcher
-    ap.add_argument("--model", default=os.environ.get("VNEXT_MODEL") or DEFAULT_MODEL)
+    ap.add_argument("--model", default=os.environ.get("BINGECONE_MODEL") or DEFAULT_MODEL)
     args = ap.parse_args(argv)
     if args.help:
         print(__doc__.strip())
         return
 
+    if args.target and WINDOWS:         # Explorer passes a drive root as D:\"
+        args.target = args.target.rstrip('"')
     target = os.path.abspath(args.target) if args.target else os.getcwd()
     start_file = None
     if os.path.isfile(target):
@@ -628,7 +833,7 @@ def main(argv):
         return
 
     if start_file:
-        start = [os.path.realpath(v) for v in videos].index(start_file)
+        start = [path_key(v) for v in videos].index(path_key(start_file))
     elif args.episode:
         try:
             start = int(args.episode) - 1
@@ -654,28 +859,43 @@ def main(argv):
         return
 
     if start >= len(videos):
-        print(f"All {len(videos)} watched. Restart with: vnext \"{target}\" 1")
+        msg = f"All {len(videos)} watched. Restart with: bingecone \"{target}\" 1"
+        print(msg)
+        popup(msg)
         return
 
+    exe = find_vlc()
+    if not exe:
+        die("VLC not found (install it, or set BINGECONE_VLC to its path)")
+
+    extra, env = [], dict(os.environ)
+    if args.skip and backend() == "http":
+        port, password = free_port(), secrets.token_urlsafe(16)
+        env["BINGECONE_HTTP"] = f"{port}:{password}"
+        extra = ["--extraintf=http", "--http-host=127.0.0.1", f"--http-port={port}",
+                 f"--http-password={password}", "--no-one-instance"]
+    elif args.skip and not shutil.which("playerctl"):
+        die("auto-skip needs playerctl")
+
     print(f"▶ {os.path.basename(videos[start])}  ({start + 1}/{len(videos)}, "
-          f"{len(videos) - start - 1} more queued)")
-    subprocess.Popen(["vlc", *videos[start:]], stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+          f"{len(videos) - start - 1} more queued)", flush=True)
+    launch_vlc(exe, videos[start:], extra)
 
     if args.skip:
-        if not shutil.which("playerctl"):
-            die("auto-skip needs playerctl")
         problem = ollama_problem(args.model)
         print("auto-skip on: intro (audio match)" +
               (f", credits off ({problem})" if problem else f", credits ({args.model})") +
               f"\n  log: {WATCH_LOG}")
         os.makedirs(CACHE_DIR, exist_ok=True)
+        detach = {"creationflags": subprocess.CREATE_NO_WINDOW
+                  | subprocess.CREATE_NEW_PROCESS_GROUP
+                  | subprocess.BELOW_NORMAL_PRIORITY_CLASS} if WINDOWS \
+            else {"start_new_session": True}
         with open(WATCH_LOG, "w") as logf:
             subprocess.Popen([sys.executable, os.path.realpath(__file__), "--watch",
                               "--model", args.model, target, str(start + 1)],
                              stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
-                             start_new_session=True)
+                             env=env, **detach)
 
 
 if __name__ == "__main__":
