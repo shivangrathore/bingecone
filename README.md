@@ -113,6 +113,39 @@ current episode first. Results are cached, so later runs skip straight away. Run
 `--scan` beforehand to have everything ready. Each skip happens once per episode:
 seek back into an intro and it plays.
 
+## Cold start
+
+What happens the first time you run `bingecone -s` on a season, with nothing
+cached and Ollama not running:
+
+1. VLC opens and plays straight away. Analysis runs in the background.
+2. **Intros** for the whole folder are found first.
+3. **Ollama** is started (`ollama serve`), only because there are episodes
+   without cached credits. The first frame sent loads the model into memory.
+4. **Credits** are analysed one episode at a time, starting with the one you are
+   watching.
+5. Ollama is stopped again, and the results are cached. Later runs need neither
+   the analysis nor Ollama.
+
+Rough timings for an 8-episode season on a desktop with a GPU (CPU only is much
+slower):
+
+| Step | Time |
+|---|---|
+| Intros, whole season | 4 s |
+| Ollama server start | 1 s |
+| Credits, per episode (the first includes loading the model) | about 13 s |
+
+What you may notice on that first run:
+
+- An intro right at the start of the episode plays for a few seconds before it
+  is skipped.
+- Closing VLC stops the analysis. The remaining episodes are done next time.
+- A model you haven't pulled is not downloaded for you: credits are not
+  analysed and `watch.log` shows the `ollama pull` command.
+
+To have everything ready before you sit down, run `bingecone --scan DIR`.
+
 ## How it works
 
 - **Continue** reads the `RecentsMRL` section of VLC's Qt settings. VLC writes
